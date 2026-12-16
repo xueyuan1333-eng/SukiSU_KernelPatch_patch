@@ -189,10 +189,11 @@ static uint64_t __noinline get_or_create_pte(map_data_t *data, uint64_t va, uint
             if (lv != 3) {
                 pxd_pa = map_phys_alloc(data, page_size, page_size);
                 alloc_flag = 1;
+                pxd_desc = pxd_pa | 0x3; // valid table descriptor
             } else {
                 pxd_pa = pa;
+                pxd_desc = (pxd_pa) | attr_prot;
             }
-            pxd_desc = (pxd_pa) | attr_prot;
             *((uint64_t *)pxd_entry_va) = pxd_desc;
         }
         pxd_va = phys_to_lm(data, pxd_pa);
@@ -236,7 +237,11 @@ typedef struct
 } scratch_t;
 
 #define SCRATCH_DESC_TABLE (0x3ull)
-#define SCRATCH_DESC_PAGE (0x703ull) // V|AF|SH inner|AttrIndx 0|EL1 RW (no contiguous)
+/* Linux PIE uses USER/DBM/PXN/UXN as permission index bits. The legacy
+ * 0x703 descriptor selects index 0 (no access) with TCR2_EL1.PIE enabled.
+ * WRITE(DBM)|PXN|UXN selects PAGE_KERNEL's index 0xe (RW), and is also
+ * writable, non-executable kernel memory under the legacy permission ABI. */
+#define SCRATCH_DESC_PAGE (0x0068000000000703ull)
 
 static int scratch_prep(map_data_t *data, scratch_t *sc)
 {
@@ -455,7 +460,8 @@ static uint64_t install_kp_linear(map_data_t *data, scratch_t *sc)
             uint64_t base = ((i << top_shift) | high_mask) & 0xFFFFFFFFFFFFFFFFull;
             // V | 1GB block | AF | SH inner | AttrIndx 0 | EL1 RW
             for (uint64_t k = 0; k < run; k++) {
-                *(uint64_t *)(pgd + (i + k) * 8) = (((ram_base >> 30) + k) << 30) | 0x701ull;
+                *(uint64_t *)(pgd + (i + k) * 8) =
+                    (((ram_base >> 30) + k) << 30) | (SCRATCH_DESC_PAGE & ~2ull);
             }
             flush_tlb_all();
             // linear_voffset so that pa + lv lands inside the window run
@@ -465,7 +471,14 @@ static uint64_t install_kp_linear(map_data_t *data, scratch_t *sc)
     return 0;
 }
 
-void __noinline _paging_init()
+/*
+ * Called from the assembly trampoline in map1.S. `ctx` points at the saved
+ * caller context (callee-saved registers, x29/x30 and caller sp) which
+ * start() restores verbatim when it returns directly to the paging_init
+ * caller. The map code around this function is overwritten by restore_map(),
+ * so start() must not return through this frame.
+ */
+void __noinline _paging_init_body(uint64_t *ctx)
 {
 	map_data_t buf;
 	map_data_t *data = &buf;
@@ -588,6 +601,6 @@ void __noinline _paging_init()
     // free old start
     ((memblock_free_f)data->map_symbol.memblock_free_relo)(old_start_pa, reserve_size);
 
-    // start
-    ((start_f)start_va)(data->kimage_voffset, data->linear_voffset);
+    // start (returns to the paging_init caller through the saved ctx)
+    ((start_f)start_va)(data->kimage_voffset, data->linear_voffset, ctx);
 }

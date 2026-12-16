@@ -156,7 +156,7 @@ int kallsyms_on_each_match_symbol(int (*fn)(void *, unsigned long), const char *
         return kernel_kallsyms_on_each_match_symbol(fn, name, data);
     }
     if (unlikely(!kallsyms_on_each_symbol)) return 0;
-    if (kver <= VERSION(6, 1, 0)) {
+    if (kver < VERSION(6, 2, 0)) {
         return kallsyms_on_each_symbol(kallsyms_on_each_match_symbol_cb, &ctx);
     }
     kallsyms_on_each_symbol_nomod_t kallsyms_on_each_symbol_nomod =
@@ -165,15 +165,15 @@ int kallsyms_on_each_match_symbol(int (*fn)(void *, unsigned long), const char *
 }
 KP_EXPORT_SYMBOL(kallsyms_on_each_match_symbol);
 
-static bool suffix_contains_cfi(const char *suffix)
+static bool suffix_has_token(const char *suffix, const char *tok, size_t tok_len)
 {
-    size_t i;
-
-    for (i = 0; suffix[i]; i++) {
-        if (suffix[i] == 'c' && suffix[i + 1] == 'f' && suffix[i + 2] == 'i' &&
-            (i == 0 || suffix[i - 1] == '.' || suffix[i - 1] == '$') &&
-            (!suffix[i + 3] || suffix[i + 3] == '.' || suffix[i + 3] == '$'))
-            return true;
+    for (size_t i = 0; suffix[i]; i++) {
+        if ((i == 0 || suffix[i - 1] == '.' || suffix[i - 1] == '$')) {
+            size_t j = 0;
+            while (j < tok_len && suffix[i + j] == tok[j]) j++;
+            if (j == tok_len && (!suffix[i + j] || suffix[i + j] == '.' || suffix[i + j] == '$'))
+                return true;
+        }
     }
     return false;
 }
@@ -186,7 +186,13 @@ static bool symbol_has_compiler_suffix(const char *name, const char *base)
         if (name[i] != base[i]) return false;
     }
     if (!(name[i] == '.' || name[i] == '$') || !name[i + 1]) return false;
-    if (suffix_contains_cfi(name + i + 1)) return false; /* skip .cfi_jt stubs */
+    const char *suffix = name + i + 1;
+    /* Reject static data / instrumentation suffixes (._alloc_tag, .__warned,
+     * .__key, .__func__, etc.), CFI jump-table stubs, and non-entry split blocks. */
+    if (suffix[0] == '_') return false;
+    if (suffix_has_token(suffix, "cfi", 3)) return false;
+    if (suffix_has_token(suffix, "cold", 4)) return false;
+    if (suffix_has_token(suffix, "part", 4)) return false;
     return true;
 }
 
@@ -223,7 +229,7 @@ unsigned long kallsyms_lookup_name_by_suffix(const char *name){
     lookup.base = name;
     lookup.addr = 0;
 
-    if (kver <= VERSION(6, 1, 0)) {
+    if (kver < VERSION(6, 2, 0)) {
         kallsyms_on_each_symbol(lookup_suffix_cb, &lookup);
     } else {
         typedef int (*kallsyms_on_each_symbol_nomod_t)(int (*fn)(void *, const char *, unsigned long), void *data);
@@ -528,13 +534,17 @@ void restore_map()
     uint64_t end = start + start_preset.map_backup_len;
     log_boot("Restore: %llx, %llx\n", start, end);
 
-    for (uint64_t i = start; i < align_ceil(end, page_size); i += page_size) {
+    /* The anchor need not be page-aligned. Never write into the next page
+     * before making that page writable; GKI 6.18 maps text read-only. */
+    for (uint64_t i = align_floor(start, page_size); i < end; i += page_size) {
         uint64_t *pte = pgtable_entry_kernel(i);
         uint64_t orig = *pte;
         *pte = (orig | PTE_DBM) & ~PTE_RDONLY;
         flush_tlb_kernel_page(i);
-        for (uint64_t j = i; j >= start && j < end && j < i + page_size; j += 8) {
-            *(uint64_t *)j = *(uint64_t *)(start_preset.map_backup + (j - start));
+        uint64_t copy_start = i > start ? i : start;
+        uint64_t copy_end = i + page_size < end ? i + page_size : end;
+        for (uint64_t j = copy_start; j + 4 <= copy_end; j += 4) {
+            *(uint32_t *)j = *(uint32_t *)(start_preset.map_backup + (j - start));
         }
         *pte = orig;
         flush_tlb_kernel_page(i);
@@ -709,7 +719,8 @@ static int start_init(uint64_t kimage_voff, uint64_t linear_voff)
 void symbol_init();
 int patch();
 
-int __attribute__((section(".start.text"))) __noinline start(uint64_t kimage_voff, uint64_t linear_voff)
+int __attribute__((section(".start.text"))) __noinline start(uint64_t kimage_voff, uint64_t linear_voff,
+                                                                   uint64_t *ctx)
 {
     int rc = 0;
     // raw stash for post-mortem debugging: no vsnprintf available yet here
@@ -727,35 +738,32 @@ int __attribute__((section(".start.text"))) __noinline start(uint64_t kimage_vof
     predata_init();
     symbol_init();
     rc = patch();
-    // Return to the kernel's paging_init caller directly, restoring
-    // _paging_init's callee-saved registers from its frame: [our x29] = its
-    // x29 (P); its saved x19-x28 at P+16..P+88; the caller's frame pointer
-    // at [P]; the kernel's return address at P+8; the caller's sp at
-    // P+0x280 (frame 0x290 with x29 = sp + 0x10 — the same layout on the
-    // scratch and legacy _paging_init paths, since it is the same compiled
-    // function entered via blr in both cases).  x29 must be restored from
-    // [P], exactly like _paging_init's own epilogue (ldp x29, x30,
-    // [sp, #16]) — returning with x29 = P instead of the caller's FP hangs
-    // the 4.9 device kernel in setup_arch's post-paging_init code.  This
-    // bypasses _paging_init's epilogue, which lives in the RESTORED map
-    // anchor: with the map section (~0xf10, scratch machinery included)
-    // larger than the carved hole, the epilogue position can land
-    // mid-function inside e.g. do_tcp_getsockopt, and executing those
-    // restored native bytes kills 5.10 GKI before the console is up
-    // (verified in QEMU).  The historical 4.9 tail-return boot loop was
-    // confounded with the scratch path running on 4.x.
+    // Return to the kernel's paging_init caller directly, restoring the
+    // caller context saved by the _paging_init trampoline (map1.S). We must
+    // not return through _paging_init's own frame: its code lives in the map
+    // anchor, which restore_map() has already overwritten with the original
+    // kernel bytes. Deriving the caller's sp from compiler-generated frame
+    // offsets is not portable: GCC 15 builds _paging_init with frame 0x2a0
+    // and x29 = sp + 0x10 (caller sp at P + 0x290), while the old hardcoded
+    // P + 0x280 matched only older frames. With sp 0x10 too low, setup_arch's
+    // epilogue loaded the dead map_data tail (kimage_voffset/linear_voffset)
+    // as x29/x30 and branched to 0xffffff7fc0000000 right after psci init.
+    // ctx layout (see map1.S): x19..x28 at 0..0x48, x29/x30 at 0x50/0x58,
+    // caller sp at 0x60.
     __asm__ volatile(
-        "ldr x10, [x29]\n"
-        "ldp x19, x20, [x10, #16]\n"
-        "ldp x21, x22, [x10, #32]\n"
-        "ldp x23, x24, [x10, #48]\n"
-        "ldp x25, x26, [x10, #64]\n"
-        "ldp x27, x28, [x10, #80]\n"
-        "ldr x29, [x10]\n"
-        "ldr x30, [x10, #8]\n"
-        "add sp, x10, #0x280\n"
+        "mov x10, %0\n"
+        "ldp x19, x20, [x10, #0]\n"
+        "ldp x21, x22, [x10, #16]\n"
+        "ldp x23, x24, [x10, #32]\n"
+        "ldp x25, x26, [x10, #48]\n"
+        "ldp x27, x28, [x10, #64]\n"
+        "ldp x29, x30, [x10, #80]\n"
+        "ldr x11, [x10, #96]\n"
+        "mov sp, x11\n"
         "ret\n"
-        : : : "x10", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
-              "x27", "x28", "x29", "x30", "memory");
+        :
+        : "r"(ctx)
+        : "x10", "x11", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26",
+          "x27", "x28", "x29", "x30", "memory");
     __builtin_unreachable();
 }
